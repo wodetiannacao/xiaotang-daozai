@@ -94,17 +94,34 @@ foreach ($path in @($app, $updates)) {
     }
 }
 
-Replace-ExactOnce `
-    -Path $app `
-    -Pattern '(?m)^const HOVER_INTENT: f64 = [^;]+;' `
-    -Replacement ("const HOVER_INTENT: f64 = {0};" -f $HoverIntent) `
-    -Label 'HOVER_INTENT'
+$model = Join-Path $root 'src/model.rs'
+if ((Read-Utf8NoBom $app) -match '(?m)^const HOVER_INTENT: f64 = ') {
+    # 旧版上游（<= v0.6.70）：悬停延迟是 app.rs 里的常量。
+    Replace-ExactOnce `
+        -Path $app `
+        -Pattern '(?m)^const HOVER_INTENT: f64 = [^;]+;' `
+        -Replacement ("const HOVER_INTENT: f64 = {0};" -f $HoverIntent) `
+        -Label 'HOVER_INTENT'
 
-Replace-ExactOnce `
-    -Path $app `
-    -Pattern '(?m)^const MINIMAL_HOVER_INTENT: f64 = [^;]+;' `
-    -Replacement ("const MINIMAL_HOVER_INTENT: f64 = {0};" -f $MinimalHoverIntent) `
-    -Label 'MINIMAL_HOVER_INTENT'
+    Replace-ExactOnce `
+        -Path $app `
+        -Pattern '(?m)^const MINIMAL_HOVER_INTENT: f64 = [^;]+;' `
+        -Replacement ("const MINIMAL_HOVER_INTENT: f64 = {0};" -f $MinimalHoverIntent) `
+        -Label 'MINIMAL_HOVER_INTENT'
+} else {
+    # 新版上游（有「展开速度」设置）：只改「标准」档的悬停延迟，快速 / 舒缓档不动。
+    if (-not (Test-Path -LiteralPath $model -PathType Leaf)) { throw "找不到文件：$model" }
+    Replace-ExactOnce `
+        -Path $model `
+        -Pattern '(?m)^(\s*)\(Self::Standard, false\) => [0-9.]+,' `
+        -Replacement ('$1(Self::Standard, false) => {0},' -f $HoverIntent) `
+        -Label 'Standard hover_delay'
+    Replace-ExactOnce `
+        -Path $model `
+        -Pattern '(?m)^(\s*)\(Self::Standard, true\) => [0-9.]+,' `
+        -Replacement ('$1(Self::Standard, true) => {0},' -f $MinimalHoverIntent) `
+        -Label 'Standard minimal hover_delay'
+}
 
 $appText = Read-Utf8NoBom $app
 if ($appText -notmatch '(?m)^const LEAVE_DELAY: f64 = 0\.12;' ) {
@@ -231,6 +248,21 @@ $wheel_init_new = @'
             wheel_page_lock_pos: None,
             drag_hot: false,
 '@
+if (-not (Read-Utf8NoBom $app).Contains($wheel_init_old.Replace("`r`n", "`n").TrimEnd()) -and (Read-Utf8NoBom $app) -notmatch 'wheel_page_lock_until: -1\.0') {
+    # 新版上游（>= v0.6.76）：wheel_page_at 后面不再紧跟 drag_hot，改用 cfg 属性行作锚点。
+    $wheel_init_old = @'
+            wheel_page_at: -1.0,
+            #[cfg(all(windows, feature="sdk-js"))]
+            plugin_file_drop: Default::default(),
+'@
+    $wheel_init_new = @'
+            wheel_page_at: -1.0,
+            wheel_page_lock_until: -1.0,
+            wheel_page_lock_pos: None,
+            #[cfg(all(windows, feature="sdk-js"))]
+            plugin_file_drop: Default::default(),
+'@
+}
 Replace-UniqueSnippet `
     -Path $app `
     -Old $wheel_init_old `
@@ -258,6 +290,23 @@ if ($usesPageTurnDuration) {
         self.wheel_page_lock_until=-1.0;
         self.wheel_page_lock_pos=None;
         if self.drag_departing {
+'@
+}
+# ③b 新版上游（>= v0.6.76）：go() 只做模块开关、清插件提示后转给 turn_to_page。
+if ((Read-Utf8NoBom $app).Contains('fn turn_to_page(')) {
+    $wheel_go_old = @'
+        if page == self.page {return;}
+        #[cfg(feature="sdk-js")]
+        self.plugins.clear_island_prompts();
+        self.turn_to_page(page,dir);
+'@
+    $wheel_go_new = @'
+        if page == self.page {return;}
+        self.wheel_page_lock_until=-1.0;
+        self.wheel_page_lock_pos=None;
+        #[cfg(feature="sdk-js")]
+        self.plugins.clear_island_prompts();
+        self.turn_to_page(page,dir);
 '@
 }
 Replace-UniqueSnippet `
@@ -598,6 +647,193 @@ if ($usesPageTurnDuration) {
         } else {self.wheel_delta=0.0;}
 '@
 }
+# ④b 新版上游（>= v0.6.76）：滚轮处理加了 editing / island_prompt_pending / TODO_PAGE 滚动区。
+if ((Read-Utf8NoBom $app).Contains('fn turn_to_page(')) {
+    $wheel_handler_old = @'
+        if !island_prompt_pending && !plugin_notice_detail && (!editing || scrolling_todo_editor) && page_hover && self.open && self.reveal > 0.95 {
+            let (scroll, left, right, esc) = ctx.input(|i| (i.raw_scroll_delta.y, i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Escape)));
+            if esc { self.hover_lock = true; }
+            if !editing && (left || right) {
+                self.wheel_delta=0.0;
+                self.navigate_page(right);
+            } else if scroll!=0.0 {
+                let cursor=env.cursor.unwrap()-(self.content_origin(win)+offset).to_vec2();
+                let mail_reading=inside && self.page==5 && self.mail.open_uid.is_some();
+                let mail_list=self.page==5 && !self.mail.accounts.is_empty() && self.mail.open_uid.is_none() && self.mail_list_bounds().contains(cursor);
+                let music_volume=self.page==0 && (Rect::from_min_max(Pos2::new(354.0,106.0),Pos2::new(380.0,130.0)).contains(cursor)
+                    || self.music_volume_open && self.music_volume_bounds().contains(cursor));
+                #[cfg(feature="sdk-js")]
+                let status_scroll=self.plugin_canvas_frame.as_ref().is_some_and(|(page, frame)| {
+                    let pointer = env.cursor.unwrap();
+                    *page==self.page && (frame.canvas_scroll.is_some_and(|area|area.contains(pointer))
+                        || frame.form_scroll_areas.iter().any(|area|area.contains(pointer)))
+                }) || self.page.checked_sub(PAGE_NAMES.len())
+                    .and_then(|index|self.status_pages.get(index))
+                    .and_then(|(id,_)|{
+                        let (_,status,health)=self.plugins.status_page(id)?;
+                        if health!=crate::plugin_status::StatusHealth::Ready {return None;}
+                        crate::plugin_status_ui::status_scroll_area(status?,self.plugins.status_layout(id)?)
+                    }).is_some_and(|area|area.contains(cursor));
+                #[cfg(not(feature="sdk-js"))]
+                let status_scroll=false;
+                if mail_reading || mail_list || music_volume || status_scroll {self.wheel_delta=0.0;}
+                else {
+                    // 累积高精度滚轮的小幅输入；停顿或反向时丢弃上一段余量。
+                    if self.t-self.wheel_at>0.18 || self.wheel_delta*scroll<0.0 {self.wheel_delta=0.0;}
+                    self.wheel_at=self.t;
+                    self.wheel_delta+=scroll;
+                    if self.wheel_delta.abs()>=8.0 {
+                        let next=self.wheel_delta<0.0;
+                        self.wheel_delta=0.0;
+                        // 性能 CPU、内存详情的程序列表：滚轮在列表上只滚列表，滚到头也不翻页。
+                        let performance_list=self.page==PERFORMANCE_PAGE && crate::performance_ui::list_area().contains(cursor);
+                        let performance_max=if performance_list {self.performance_list_max()}else{0};
+                        let clipboard_tab=self.page==3 && self.shelf_tab==1;
+                        let clipboard_body=clipboard_tab && Rect::from_min_max(Pos2::new(42.0,31.0),Pos2::new(377.0,124.0)).contains(cursor);
+                        let list=match self.page {
+                            CALENDAR_PAGE=>self.calendar_scroll(cursor,env),
+                            TODO_PAGE if crate::pages::TODO_LIST_RECT.contains(cursor)
+                                =>Some((&mut self.todo_first,self.todo_scroll_max)),
+                            3 if clipboard_body
+                                =>Some((&mut self.clip_first,self.clipboard.lock().items.len().saturating_sub(crate::pages::CLIP_ROWS))),
+                            3 if !clipboard_tab && Rect::from_min_max(Pos2::new(36.0,28.0),Pos2::new(383.0,128.0)).contains(cursor)
+                                =>Some((&mut self.shelf_first,self.shelf.items.len().saturating_sub(5))),
+                            PERFORMANCE_PAGE if performance_list && performance_max>0
+                                =>Some((&mut self.performance.list_first,performance_max)),
+                            _=>None,
+                        };
+                        let content_scrolls=list.as_ref().is_some_and(|(_,max)|*max>0);
+                        let scrolled=list.is_some_and(|(first,max)|{
+                            let target=if next {(*first+1).min(max)}else{first.saturating_sub(1)};
+                            let changed=target!=*first;*first=target;changed
+                        });
+                        // 内容溢出时滚动列表并停在边界；未溢出时滚轮翻页。
+                        if !editing && !scrolled && !content_scrolls && self.t-self.wheel_page_at>=0.08 {
+                            self.navigate_page(next);
+                            self.wheel_page_at=self.t;
+                        }
+                        ctx.input_mut(|i|{i.raw_scroll_delta=Vec2::ZERO;i.smooth_scroll_delta=Vec2::ZERO;});
+                    }
+                }
+            }
+        } else {self.wheel_delta=0.0;}
+'@
+    $wheel_handler_new = @'
+        // 滚轮切页惯性只用窗口坐标判断位移，避免从矮页切到高页时 content_origin 变化被误判为移动。
+        // 仅由滚轮触发的 navigate_page 启动锁定；点击/键盘 go()、编辑、阅读邮件、音量条展开都会清掉。
+        if self.wheel_page_lock_pos.is_some() {
+            let moved=env.cursor.map_or(true,|c|self.wheel_page_lock_pos.is_some_and(|p|c.distance(p)>WHEEL_PAGE_LOCK_MOVE));
+            if self.t>=self.wheel_page_lock_until || moved || !self.open || !page_hover || plugin_notice_detail
+                || self.is_editing() || self.mail.open_uid.is_some() || self.music_volume_open
+            {
+                self.wheel_page_lock_until=-1.0;
+                self.wheel_page_lock_pos=None;
+            } else {
+                ctx.input_mut(|i|i.smooth_scroll_delta=Vec2::ZERO);
+            }
+        }
+        if !island_prompt_pending && !plugin_notice_detail && (!editing || scrolling_todo_editor) && page_hover && self.open && self.reveal > 0.95 {
+            let (scroll_y, scroll_x, left, right, esc, shift) = ctx.input(|i| (i.raw_scroll_delta.y, i.raw_scroll_delta.x, i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Escape), i.modifiers.shift));
+            if esc { self.hover_lock = true; }
+            if !editing && (left || right) {
+                self.wheel_delta=0.0;
+                self.navigate_page(right);
+            } else {
+                let cursor=env.cursor.unwrap()-(self.content_origin(win)+offset).to_vec2();
+                let mail_reading=inside && self.page==5 && self.mail.open_uid.is_some();
+                // egui 0.31 在按下 Shift 时把垂直滚轮写入 raw_scroll_delta.x，并把 y 清零。
+                let scroll=if shift {scroll_x+scroll_y}else{scroll_y};
+                let force_page=!editing && !mail_reading && scroll!=0.0 && (shift || self.wheel_page_lock_pos.is_some());
+                if force_page {
+                    if self.t-self.wheel_at>0.18 || self.wheel_delta*scroll<0.0 {self.wheel_delta=0.0;}
+                    self.wheel_at=self.t;
+                    self.wheel_delta+=scroll;
+                    if self.wheel_delta.abs()>=8.0 {
+                        let next=self.wheel_delta<0.0;
+                        self.wheel_delta=0.0;
+                        if self.t-self.wheel_page_at>=0.08 {
+                            let from=self.page;
+                            self.navigate_page(next);
+                            self.wheel_page_at=self.t;
+                            if self.page!=from {
+                                self.wheel_page_lock_until=self.t+WHEEL_PAGE_LOCK;
+                                self.wheel_page_lock_pos=env.cursor;
+                            }
+                        }
+                    }
+                    ctx.input_mut(|i|{
+                        i.raw_scroll_delta=Vec2::ZERO;
+                        i.smooth_scroll_delta=Vec2::ZERO;
+                        i.events.retain(|event|!matches!(event,egui::Event::MouseWheel{..}));
+                    });
+                } else if scroll_y!=0.0 {
+                    let mail_list=self.page==5 && !self.mail.accounts.is_empty() && self.mail.open_uid.is_none() && self.mail_list_bounds().contains(cursor);
+                    let music_volume=self.page==0 && (Rect::from_min_max(Pos2::new(354.0,106.0),Pos2::new(380.0,130.0)).contains(cursor)
+                        || self.music_volume_open && self.music_volume_bounds().contains(cursor));
+                    #[cfg(feature="sdk-js")]
+                    let status_scroll=self.plugin_canvas_frame.as_ref().is_some_and(|(page, frame)| {
+                        let pointer = env.cursor.unwrap();
+                        *page==self.page && (frame.canvas_scroll.is_some_and(|area|area.contains(pointer))
+                            || frame.form_scroll_areas.iter().any(|area|area.contains(pointer)))
+                    }) || self.page.checked_sub(PAGE_NAMES.len())
+                        .and_then(|index|self.status_pages.get(index))
+                        .and_then(|(id,_)|{
+                            let (_,status,health)=self.plugins.status_page(id)?;
+                            if health!=crate::plugin_status::StatusHealth::Ready {return None;}
+                            crate::plugin_status_ui::status_scroll_area(status?,self.plugins.status_layout(id)?)
+                        }).is_some_and(|area|area.contains(cursor));
+                    #[cfg(not(feature="sdk-js"))]
+                    let status_scroll=false;
+                    if mail_reading || mail_list || music_volume || status_scroll {self.wheel_delta=0.0;}
+                    else {
+                        let scroll=scroll_y;
+                        // 累积高精度滚轮的小幅输入；停顿或反向时丢弃上一段余量。
+                        if self.t-self.wheel_at>0.18 || self.wheel_delta*scroll<0.0 {self.wheel_delta=0.0;}
+                        self.wheel_at=self.t;
+                        self.wheel_delta+=scroll;
+                        if self.wheel_delta.abs()>=8.0 {
+                            let next=self.wheel_delta<0.0;
+                            self.wheel_delta=0.0;
+                            // 性能 CPU、内存详情的程序列表：滚轮在列表上只滚列表，滚到头也不翻页。
+                            let performance_list=self.page==PERFORMANCE_PAGE && crate::performance_ui::list_area().contains(cursor);
+                            let performance_max=if performance_list {self.performance_list_max()}else{0};
+                            let clipboard_tab=self.page==3 && self.shelf_tab==1;
+                            let clipboard_body=clipboard_tab && Rect::from_min_max(Pos2::new(42.0,31.0),Pos2::new(377.0,124.0)).contains(cursor);
+                            let list=match self.page {
+                                CALENDAR_PAGE=>self.calendar_scroll(cursor,env),
+                                TODO_PAGE if crate::pages::TODO_LIST_RECT.contains(cursor)
+                                    =>Some((&mut self.todo_first,self.todo_scroll_max)),
+                                3 if clipboard_body
+                                    =>Some((&mut self.clip_first,self.clipboard.lock().items.len().saturating_sub(crate::pages::CLIP_ROWS))),
+                                3 if !clipboard_tab && Rect::from_min_max(Pos2::new(36.0,28.0),Pos2::new(383.0,128.0)).contains(cursor)
+                                    =>Some((&mut self.shelf_first,self.shelf.items.len().saturating_sub(5))),
+                                PERFORMANCE_PAGE if performance_list && performance_max>0
+                                    =>Some((&mut self.performance.list_first,performance_max)),
+                                _=>None,
+                            };
+                            let content_scrolls=list.as_ref().is_some_and(|(_,max)|*max>0);
+                            let scrolled=list.is_some_and(|(first,max)|{
+                                let target=if next {(*first+1).min(max)}else{first.saturating_sub(1)};
+                                let changed=target!=*first;*first=target;changed
+                            });
+                            // 内容溢出时滚动列表并停在边界；未溢出时滚轮翻页。
+                            if !editing && !scrolled && !content_scrolls && self.t-self.wheel_page_at>=0.08 {
+                                let from=self.page;
+                                self.navigate_page(next);
+                                self.wheel_page_at=self.t;
+                                if self.page!=from {
+                                    self.wheel_page_lock_until=self.t+WHEEL_PAGE_LOCK;
+                                    self.wheel_page_lock_pos=env.cursor;
+                                }
+                            }
+                            ctx.input_mut(|i|{i.raw_scroll_delta=Vec2::ZERO;i.smooth_scroll_delta=Vec2::ZERO;i.events.retain(|event|!matches!(event,egui::Event::MouseWheel{..}));});
+                        }
+                    }
+                }
+            }
+        } else {self.wheel_delta=0.0;}
+'@
+}
 Replace-UniqueSnippet `
     -Path $app `
     -Old $wheel_handler_old `
@@ -658,6 +894,50 @@ if ($usesPageTurnDuration) {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::app::CANVAS_W, WIN_H))),
             time: Some(self.t),
+            events,
+            hovered_files:self.hovered_files.clone(),
+            dropped_files:std::mem::take(&mut self.dropped_files),
+            focused: true,
+            modifiers,
+            ..Default::default()
+        };
+'@
+}
+# 新版上游（>= v0.6.76）：frame 转给 frame_at_refresh（带刷新率）。
+if ((Read-Utf8NoBom $tests).Contains('fn frame_at_refresh(')) {
+    $test_frame_old = @'
+    fn frame(&mut self, events: Vec<egui::Event>) {
+        self.frame_at_refresh(events, 60.0);
+    }
+    fn frame_at_refresh(&mut self, events: Vec<egui::Event>, hz: f64) -> std::time::Duration {
+        self.t += 1.0 / hz;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::app::CANVAS_W, WIN_H))),
+            time: Some(self.t),
+            predicted_dt: (1.0 / hz) as f32,
+            events,
+            hovered_files:self.hovered_files.clone(),
+            dropped_files:std::mem::take(&mut self.dropped_files),
+            focused: true,
+            ..Default::default()
+        };
+'@
+    $test_frame_new = @'
+    fn frame(&mut self, events: Vec<egui::Event>) {
+        self.frame_with(events, Default::default());
+    }
+    fn frame_with(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
+        self.frame_at_refresh_with(events, 60.0, modifiers);
+    }
+    fn frame_at_refresh(&mut self, events: Vec<egui::Event>, hz: f64) -> std::time::Duration {
+        self.frame_at_refresh_with(events, hz, Default::default())
+    }
+    fn frame_at_refresh_with(&mut self, events: Vec<egui::Event>, hz: f64, modifiers: egui::Modifiers) -> std::time::Duration {
+        self.t += 1.0 / hz;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::app::CANVAS_W, WIN_H))),
+            time: Some(self.t),
+            predicted_dt: (1.0 / hz) as f32,
             events,
             hovered_files:self.hovered_files.clone(),
             dropped_files:std::mem::take(&mut self.dropped_files),
