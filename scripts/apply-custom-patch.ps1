@@ -1100,4 +1100,17 @@ Replace-UniqueSnippet `
     -New $test_wheel_cases_new `
     -Label '滚轮惯性与 Shift+滚轮测试'
 
+# --- 上游 v0.6.76 的 daozai-record 示例程序漏了 Env.island_hotkey_pressed，会让 cargo test --all-targets --features record 编译失败 ---
+$record = Join-Path $root 'src/bin/daozai-record/main.rs'
+if (Test-Path -LiteralPath $record -PathType Leaf) {
+    $recordText = Read-Utf8NoBom $record
+    if ($recordText -match 'let env = Env \{' -and $recordText -notmatch 'island_hotkey_pressed') {
+        Replace-ExactOnce `
+            -Path $record `
+            -Pattern '(?m)^([ \t]*)recording:true,[ \t]*$' `
+            -Replacement ('$1recording:true,' + "`n" + '$1island_hotkey_pressed:false,') `
+            -Label 'daozai-record Env 缺少 island_hotkey_pressed'
+    }
+}
+
 Write-Host ("已将悬停延迟改为 HOVER_INTENT={0}s、MINIMAL_HOVER_INTENT={1}s，更新源改为 {2}，并打上 0.60s 滚轮切页惯性与 Shift+滚轮补丁。" -f $HoverIntent, $MinimalHoverIntent, $TargetRepo)
