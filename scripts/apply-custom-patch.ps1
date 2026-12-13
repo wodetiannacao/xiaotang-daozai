@@ -947,6 +947,56 @@ if ((Read-Utf8NoBom $tests).Contains('fn frame_at_refresh(')) {
         };
 '@
 }
+# 新版上游（>= v0.6.77）：frame_at_refresh 再转给 frame_at_clock（带时钟）。
+if ((Read-Utf8NoBom $tests).Contains('fn frame_at_clock(')) {
+    $test_frame_old = @'
+    fn frame(&mut self, events: Vec<egui::Event>) {
+        self.frame_at_refresh(events, 60.0);
+    }
+    fn frame_at_refresh(&mut self, events: Vec<egui::Event>, hz: f64) -> std::time::Duration {
+        self.frame_at_clock(events, hz, "09:41:00")
+    }
+    fn frame_at_clock(&mut self, events: Vec<egui::Event>, hz: f64, clock: &str) -> std::time::Duration {
+        self.t += 1.0 / hz;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::app::CANVAS_W, WIN_H))),
+            time: Some(self.t),
+            predicted_dt: (1.0 / hz) as f32,
+            events,
+            hovered_files:self.hovered_files.clone(),
+            dropped_files:std::mem::take(&mut self.dropped_files),
+            focused: true,
+            ..Default::default()
+        };
+'@
+    $test_frame_new = @'
+    fn frame(&mut self, events: Vec<egui::Event>) {
+        self.frame_with(events, Default::default());
+    }
+    fn frame_with(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
+        self.frame_at_clock_with(events, 60.0, "09:41:00", modifiers);
+    }
+    fn frame_at_refresh(&mut self, events: Vec<egui::Event>, hz: f64) -> std::time::Duration {
+        self.frame_at_clock(events, hz, "09:41:00")
+    }
+    fn frame_at_clock(&mut self, events: Vec<egui::Event>, hz: f64, clock: &str) -> std::time::Duration {
+        self.frame_at_clock_with(events, hz, clock, Default::default())
+    }
+    fn frame_at_clock_with(&mut self, events: Vec<egui::Event>, hz: f64, clock: &str, modifiers: egui::Modifiers) -> std::time::Duration {
+        self.t += 1.0 / hz;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::app::CANVAS_W, WIN_H))),
+            time: Some(self.t),
+            predicted_dt: (1.0 / hz) as f32,
+            events,
+            hovered_files:self.hovered_files.clone(),
+            dropped_files:std::mem::take(&mut self.dropped_files),
+            focused: true,
+            modifiers,
+            ..Default::default()
+        };
+'@
+}
 Replace-UniqueSnippet `
     -Path $tests `
     -Old $test_frame_old `
