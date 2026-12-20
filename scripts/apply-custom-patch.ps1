@@ -213,6 +213,21 @@ const WHEEL_PAGE_LOCK_MOVE: f32 = 10.0;
 
 pub struct Options {
 '@
+    # v0.6.78 在翻页常量与 Options 之间增加了触屏参数。保留触屏参数和注释原文。
+    if ((Read-Utf8NoBom $app) -match '(?m)^const TOUCH_HOLD: f64 = ') {
+        $wheel_constants_old = @'
+const PAGE_SLIDE: f32 = 32.0;
+const PAGE_TURN_DURATION: f32 = 0.34;
+'@
+        $wheel_constants_new = @'
+const PAGE_SLIDE: f32 = 32.0;
+/// 滚轮切页后的惯性锁定时长：这段时间内指针几乎不动则继续优先切页。
+const WHEEL_PAGE_LOCK: f64 = 0.60;
+/// 惯性锁定期间允许的指针抖动（窗口/画布逻辑像素），超过则立刻解锁。
+const WHEEL_PAGE_LOCK_MOVE: f32 = 10.0;
+const PAGE_TURN_DURATION: f32 = 0.34;
+'@
+    }
 }
 Replace-UniqueSnippet `
     -Path $app `
