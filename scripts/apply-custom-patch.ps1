@@ -1165,6 +1165,18 @@ Replace-UniqueSnippet `
     -New $test_wheel_cases_new `
     -Label '滚轮惯性与 Shift+滚轮测试'
 
+# 仅回移 v0.6.78 发布后的官方 UI 测试修复（Renly1994/xiaotang-daozai@dc6705f5）。
+if ((Read-Utf8NoBom (Join-Path $root 'Cargo.toml')) -match '(?m)^version = "0\.6\.78"\r?$') {
+    $lightOld = @'
+    assert!(lit>30 && covered,"亮光帧数 {lit}");
+'@
+    $lightNew = @'
+    // 关闭系统动画时只淡入淡出，60 帧/秒下恰有 30 帧达到亮度门槛。
+    assert!(lit>=30 && covered,"亮光帧数 {lit}");
+'@
+    Replace-UniqueSnippet -Path $tests -Old $lightOld -New $lightNew -Label 'v0.6.78 消息亮光帧数边界'
+}
+
 # --- 上游 v0.6.76 的 daozai-record 示例程序漏了 Env.island_hotkey_pressed，会让 cargo test --all-targets --features record 编译失败 ---
 $record = Join-Path $root 'src/bin/daozai-record/main.rs'
 if (Test-Path -LiteralPath $record -PathType Leaf) {
